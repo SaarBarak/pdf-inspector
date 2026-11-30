@@ -549,6 +549,59 @@ const MAX_OPEN_PAIRS: u32 = 4;
 /// each reading is rendered back to display order and the first one that
 /// reproduces the line is taken, the rule N0 reading first.
 pub(crate) fn visual_to_logical(visual: &[VisualChar], rtl_base: bool) -> Vec<VisualChar> {
+    let mut logical = visual_to_logical_by_rules(visual, rtl_base);
+    if rtl_base {
+        unmirror_inverted_brackets(&mut logical);
+    }
+    logical
+}
+
+/// Turn round every paired bracket of a right-to-left line whose brackets
+/// read back inverted. Producers disagree on what a bracket drawn in
+/// right-to-left text stores: the mirrored glyph the display shows, which
+/// the rules above un-mirror, or the logical character, which un-mirroring
+/// then inverts — `)text(`. Logical text decides between them: a closing
+/// bracket never comes before its opening one. So when the line's
+/// brackets do not nest as read back, but do once every one of them is
+/// mirrored, the read-back is the inverted one and is mirrored. A line
+/// whose brackets nest neither way — a pair left open across lines, a
+/// mixed line — keeps the rules' reading.
+fn unmirror_inverted_brackets(line: &mut [VisualChar]) {
+    let nests = |brackets: &mut dyn Iterator<Item = char>| {
+        let mut stack: Vec<char> = Vec::new();
+        for c in brackets {
+            match paired_bracket(c) {
+                Some((_, true)) => stack.push(c),
+                Some((open, false)) => {
+                    if stack.pop() != Some(open) {
+                        return false;
+                    }
+                }
+                None => {}
+            }
+        }
+        stack.is_empty()
+    };
+    let brackets = || {
+        line.iter()
+            .map(|v| v.ch)
+            .filter(|&c| paired_bracket(c).is_some())
+    };
+    if brackets().next().is_none() || nests(&mut brackets()) {
+        return;
+    }
+    if !nests(&mut brackets().map(mirror_char)) {
+        return;
+    }
+    for v in line.iter_mut() {
+        if paired_bracket(v.ch).is_some() {
+            v.ch = mirror_char(v.ch);
+        }
+    }
+}
+
+/// [`visual_to_logical`] by the rules alone (see there).
+fn visual_to_logical_by_rules(visual: &[VisualChar], rtl_base: bool) -> Vec<VisualChar> {
     if visual.is_empty() {
         return Vec::new();
     }
@@ -1045,6 +1098,45 @@ mod tests {
         let display = logical_to_visual(logical, true);
         assert_eq!(display, "\u{05D3}\u{05D2} ABC (DEF) \u{05D1}\u{05D0}");
         assert_eq!(logical_text(&display, true), logical);
+    }
+
+    fn plain(s: &str) -> Vec<VisualChar> {
+        s.chars().map(|ch| VisualChar { ch, item: None }).collect()
+    }
+
+    fn text(v: &[VisualChar]) -> String {
+        v.iter().map(|v| v.ch).collect()
+    }
+
+    #[test]
+    fn inverted_brackets_of_a_logical_producer_are_turned_round() {
+        // A producer that stored the logical characters: un-mirroring left
+        // `)חזיתות מסחריות(`, which no logical text holds.
+        let mut line = plain("\u{05D4}\u{05E4}\u{05E0}\u{05D9}\u{05D4} )\u{05D7}\u{05D6}\u{05D9}\u{05EA}\u{05D5}\u{05EA} ]1[(");
+        unmirror_inverted_brackets(&mut line);
+        assert_eq!(
+            text(&line),
+            "\u{05D4}\u{05E4}\u{05E0}\u{05D9}\u{05D4} (\u{05D7}\u{05D6}\u{05D9}\u{05EA}\u{05D5}\u{05EA} [1])"
+        );
+    }
+
+    #[test]
+    fn brackets_that_already_nest_are_left_alone() {
+        let mut line = plain("\u{05D0} (\u{05D1}) [2]");
+        unmirror_inverted_brackets(&mut line);
+        assert_eq!(text(&line), "\u{05D0} (\u{05D1}) [2]");
+    }
+
+    #[test]
+    fn a_pair_open_across_lines_is_left_alone() {
+        // Only the closing half is on this line: it nests neither way.
+        let mut line = plain("\u{05D0} \u{05D1})");
+        unmirror_inverted_brackets(&mut line);
+        assert_eq!(text(&line), "\u{05D0} \u{05D1})");
+        // A line inverted in one place and right in another is not turned.
+        let mut mixed = plain(")\u{05D0}( (\u{05D1})");
+        unmirror_inverted_brackets(&mut mixed);
+        assert_eq!(text(&mixed), ")\u{05D0}( (\u{05D1})");
     }
 
     #[test]
