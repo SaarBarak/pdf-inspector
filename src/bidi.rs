@@ -927,6 +927,14 @@ pub(crate) fn logical_line_order<T>(
                     (pr + 1, true)
                 }
             }
+            // At an edge of a right-to-left line, punctuation takes the
+            // line's own direction (rules N1/N2 at sos/eos), whatever its
+            // neighbour: the left edge is where the line ends — a full
+            // stop or colon shown there closes it — and the right edge is
+            // where it starts — a bullet shown there opens it. Read right
+            // to left either way.
+            (None, Some(_)) if rtl_base => (reading.len(), true),
+            (Some(_), None) if rtl_base => (0, true),
             // At the page's left edge: the start of the reading when the
             // neighbour is read first, else its very end, turned round.
             (None, Some(r)) => {
@@ -1418,6 +1426,45 @@ mod tests {
         assert_eq!(indexes, vec![3, 1, 2, 0]);
         assert_eq!(order[2].1, "42");
         assert_eq!(order[3].1, ":");
+    }
+
+    #[test]
+    fn a_bullet_at_the_right_edge_opens_a_right_to_left_line() {
+        // A Hebrew list item as a real SOW shows it: the logical text on the
+        // left, the bullet on its own at the right. The bullet opens the
+        // line, and the text keeps its own full stop.
+        let text = "\u{05D4}-UI/UX \u{05D9}\u{05E4}\u{05D5}\u{05EA}\u{05D7}.";
+        let items = [(text, 72.0f32, 300.0f32), ("\u{2022}", 388.0, 5.0)];
+        let order = logical_line_order(
+            &items,
+            |i| i.0,
+            |i| (i.1, i.2),
+            |_| 10.0,
+            |_| false,
+            None,
+            true,
+        );
+        let indexes: Vec<usize> = order.iter().map(|(i, _)| *i).collect();
+        assert_eq!(indexes, vec![1, 0]);
+        assert_eq!(order[0].1, "\u{2022}");
+        assert_eq!(order[1].1, text);
+    }
+
+    #[test]
+    fn a_full_stop_at_the_left_edge_closes_a_right_to_left_line() {
+        let word = "\u{05E9}\u{05DC}\u{05D5}\u{05DD}";
+        let items = [(".", 90.0f32, 3.0f32), (word, 100.0, 40.0)];
+        let order = logical_line_order(
+            &items,
+            |i| i.0,
+            |i| (i.1, i.2),
+            |_| 10.0,
+            |_| false,
+            None,
+            true,
+        );
+        let indexes: Vec<usize> = order.iter().map(|(i, _)| *i).collect();
+        assert_eq!(indexes, vec![1, 0]);
     }
 
     struct XorShift(u64);
