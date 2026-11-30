@@ -709,6 +709,23 @@ fn font_cmap_entry(
             doc,
         );
     }
+    // Codes the descendant CIDFont declares but the ToUnicode CMap never
+    // names — a CMap that maps a whole alphabet but one letter — are read
+    // from the font's own reading, which the repair above only consults for
+    // control destinations. Outside fast mode only, like that repair, and
+    // never when a subset remap is in question: a renumbered subset's
+    // stale CMap leaves its declared codes unmapped wholesale, and the
+    // choice between it and its remap is made from their text at decode
+    // time, which filling it from the program would skew.
+    if build.program_repair && remapped.is_none() {
+        recover_declared_unmapped_cids(
+            &mut primary,
+            fallback.as_ref(),
+            || program.reading(),
+            font_dict,
+            doc,
+        );
+    }
     cmap_entry(
         primary,
         remapped,
@@ -717,6 +734,157 @@ fn font_cmap_entry(
         obj_num,
         build.promote,
     )
+}
+
+/// How many declared CIDs [`declared_unmapped_cids`] checks at most, so a
+/// font with a huge `/W` array or `/CIDSet` costs a bounded scan.
+const CID_HOLE_SCAN_LIMIT: usize = 4096;
+
+/// Fill the codes a Type0 font's descendant declares — in `/W`, else in its
+/// descriptor's `/CIDSet` — that `target` has no entry for, from
+/// `fallback`, else from the program's reading. Some producers write a
+/// ToUnicode CMap that covers every glyph of a subset but one: the glyph
+/// still draws, but the text layer cannot name it, so that letter is lost
+/// everywhere it appears (seen on Hebrew documents whose CMap maps
+/// U+05D0–U+05DF and U+05E1–U+05EA but not U+05E0, nun). The embedded
+/// font's own cmap still maps it. Gap interpolation does not cover this
+/// case for scripts without letter case (see [`gap_fill_class`]).
+fn recover_declared_unmapped_cids<'p>(
+    target: &mut ToUnicodeCMap,
+    fallback: Option<&ToUnicodeCMap>,
+    program_reading: impl FnOnce() -> Option<&'p ToUnicodeCMap>,
+    font_dict: &lopdf::Dictionary,
+    doc: &Document,
+) {
+    let mut codes = declared_unmapped_cids(target, font_dict, doc);
+    if codes.is_empty() {
+        return;
+    }
+    debug!(
+        "ToUnicode CMap leaves {} declared CIDs unmapped",
+        codes.len()
+    );
+    let before = codes.len();
+    if let Some(fallback) = fallback {
+        target.recover_codes(&codes, fallback);
+        codes.retain(|&code| matches!(target.lookup_code(code), CodeMapping::Unmapped));
+    }
+    if !codes.is_empty() {
+        if let Some(reading) = program_reading() {
+            target.recover_codes(&codes, reading);
+            codes.retain(|&code| matches!(target.lookup_code(code), CodeMapping::Unmapped));
+        }
+    }
+    if codes.len() != before {
+        target.refresh_gap_fills();
+    }
+}
+
+/// The CIDs a Type0 font's descendant declares — in `/W`, else in its
+/// descriptor's `/CIDSet` — that `target` has no entry for, when they are
+/// fewer than half of the declared CIDs; none otherwise. CID 0 (`.notdef`)
+/// is never text. At most [`CID_HOLE_SCAN_LIMIT`] declared CIDs are
+/// checked.
+fn declared_unmapped_cids(
+    target: &ToUnicodeCMap,
+    font_dict: &lopdf::Dictionary,
+    doc: &Document,
+) -> Vec<u16> {
+    if font_subtype(font_dict) != Some(&b"Type0"[..]) {
+        return Vec::new();
+    }
+    let Some(cid_font_dict) = get_descendant_cid_font(font_dict, doc) else {
+        return Vec::new();
+    };
+    let mut declared = declared_w_cids(cid_font_dict, doc);
+    if declared.is_empty() {
+        declared = declared_cid_set_cids(cid_font_dict, doc);
+    }
+    declared.retain(|&cid| cid != 0);
+    let unmapped: Vec<u16> = declared
+        .iter()
+        .copied()
+        .filter(|&cid| matches!(target.lookup_code(cid), CodeMapping::Unmapped))
+        .collect();
+    // Holes only: a CMap that names most of what the font declares and
+    // misses a few. One that misses most of it is not this defect — a
+    // stale or renumbered CMap — and is left to the readings built for that.
+    if unmapped.len() * 2 >= declared.len() {
+        return Vec::new();
+    }
+    unmapped
+}
+
+/// The CIDs a CIDFont's `/W` array lists, in both of its formats
+/// (`c [w1 ... wn]` and `c_first c_last w`), up to [`CID_HOLE_SCAN_LIMIT`].
+fn declared_w_cids(cid_font_dict: &lopdf::Dictionary, doc: &Document) -> Vec<u16> {
+    let resolve = |o: &Object| -> Option<Object> {
+        match o {
+            Object::Reference(r) => doc.get_object(*r).ok().cloned(),
+            other => Some(other.clone()),
+        }
+    };
+    let Some(Object::Array(arr)) = cid_font_dict.get(b"W").ok().and_then(resolve) else {
+        return Vec::new();
+    };
+    let as_u16 = |o: &Object| match resolve(o) {
+        Some(Object::Integer(n)) => u16::try_from(n).ok(),
+        _ => None,
+    };
+    let mut cids = Vec::new();
+    let mut i = 0usize;
+    while i + 1 < arr.len() && cids.len() < CID_HOLE_SCAN_LIMIT {
+        let Some(first) = as_u16(&arr[i]) else {
+            break;
+        };
+        if let Some(Object::Array(widths)) = resolve(&arr[i + 1]) {
+            let n = widths.len().min(CID_HOLE_SCAN_LIMIT - cids.len());
+            cids.extend((0..n).filter_map(|j| first.checked_add(j as u16)));
+            i += 2;
+        } else if let Some(last) = as_u16(&arr[i + 1]) {
+            let n = usize::from(last.saturating_sub(first)) + 1;
+            let n = n.min(CID_HOLE_SCAN_LIMIT - cids.len());
+            cids.extend((0..n).filter_map(|j| first.checked_add(j as u16)));
+            i += 3;
+        } else {
+            break;
+        }
+    }
+    cids
+}
+
+/// The CIDs a CIDFont descriptor's `/CIDSet` stream marks present (one bit
+/// per CID, high bit first), up to [`CID_HOLE_SCAN_LIMIT`].
+fn declared_cid_set_cids(cid_font_dict: &lopdf::Dictionary, doc: &Document) -> Vec<u16> {
+    let descriptor = match cid_font_dict.get(b"FontDescriptor") {
+        Ok(Object::Reference(r)) => doc.get_dictionary(*r).ok(),
+        Ok(Object::Dictionary(d)) => Some(d),
+        _ => None,
+    };
+    let Some(Ok(Object::Reference(r))) = descriptor.map(|d| d.get(b"CIDSet")) else {
+        return Vec::new();
+    };
+    let Ok(Object::Stream(stream)) = doc.get_object(*r) else {
+        return Vec::new();
+    };
+    let Some(bits) = program_bytes(stream, Some(crate::MAX_STREAM_DECOMPRESSED_BYTES)) else {
+        return Vec::new();
+    };
+    let mut cids = Vec::new();
+    for (byte_idx, byte) in bits.iter().enumerate() {
+        for bit in 0..8usize {
+            if cids.len() >= CID_HOLE_SCAN_LIMIT {
+                return cids;
+            }
+            if byte & (0x80 >> bit) != 0 {
+                match u16::try_from(byte_idx * 8 + bit) {
+                    Ok(cid) => cids.push(cid),
+                    Err(_) => return cids,
+                }
+            }
+        }
+    }
+    cids
 }
 
 /// The fallback CMap a font's embedded program yields, `program` being
@@ -3784,6 +3952,97 @@ fn build_fallback_cmap_for_simple(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lopdf::dictionary;
+
+    /// A ToUnicode CMap that maps three Hebrew letters but not nun (CID
+    /// 0xAA), the shape of the CMap seen in the wild.
+    fn hebrew_cmap_missing_nun() -> ToUnicodeCMap {
+        let cmap = "1 begincodespacerange\n<0000><FFFF>\nendcodespacerange\n\
+                    3 beginbfchar\n<00A9> <05DE>\n<00AB> <05D7>\n<00AC> <05DD>\nendbfchar\n";
+        ToUnicodeCMap::parse(cmap.as_bytes()).unwrap()
+    }
+
+    /// The embedded font's own reading: Identity-H means CID == GID, and the
+    /// font maps GID 0xAA to nun even though ToUnicode never does.
+    fn embedded_reading_with_nun() -> ToUnicodeCMap {
+        let mut reading = ToUnicodeCMap::new();
+        reading.code_byte_length = 2;
+        reading.char_map.insert(0x00AA, "\u{05E0}".to_string());
+        reading.char_map.insert(0x00A9, "X".to_string());
+        reading
+    }
+
+    /// A Type0 font whose descendant's `/W` array is `w`.
+    fn type0_font_with_w(w: Vec<Object>) -> (Document, lopdf::Dictionary) {
+        let mut doc = Document::new();
+        let cid_font = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "CIDFontType2",
+            "W" => w,
+        });
+        let font = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type0",
+            "Encoding" => "Identity-H",
+            "DescendantFonts" => vec![Object::Reference(cid_font)],
+        };
+        (doc, font)
+    }
+
+    #[test]
+    fn declared_cid_missing_from_tounicode_is_read_from_the_font() {
+        // `/W` declares CIDs 0xA9..=0xAC (format `c_first c_last w`).
+        let (doc, font) = type0_font_with_w(vec![0xA9.into(), 0xAC.into(), 500.into()]);
+        let mut cmap = hebrew_cmap_missing_nun();
+        let cids = [0x00, 0xA9, 0x00, 0xAA, 0x00, 0xAB, 0x00, 0xAC];
+        assert_eq!(cmap.decode_cids(&cids), "\u{05DE}\u{FFFD}\u{05D7}\u{05DD}");
+
+        let reading = embedded_reading_with_nun();
+        recover_declared_unmapped_cids(&mut cmap, None, || Some(&reading), &font, &doc);
+
+        // מנחם whole; the mapped CID 0xA9 keeps its ToUnicode text.
+        assert_eq!(cmap.decode_cids(&cids), "\u{05DE}\u{05E0}\u{05D7}\u{05DD}");
+    }
+
+    #[test]
+    fn declared_cids_in_the_array_format_are_found() {
+        // `/W` as `c [w1 ... wn]`: CIDs 0xA9, 0xAA, 0xAB.
+        let widths: Vec<Object> = vec![500.into(), 500.into(), 500.into()];
+        let (doc, font) = type0_font_with_w(vec![0xA9.into(), widths.into()]);
+        let cmap = hebrew_cmap_missing_nun();
+        assert_eq!(declared_unmapped_cids(&cmap, &font, &doc), vec![0xAA]);
+    }
+
+    #[test]
+    fn a_cmap_missing_most_declared_cids_is_not_treated_as_holes() {
+        // `/W` declares 0xA0..=0xAC; the CMap names only three of those
+        // thirteen. That is a stale or renumbered CMap, not a hole, and is
+        // left to the subset remap.
+        let (doc, font) = type0_font_with_w(vec![0xA0.into(), 0xAC.into(), 500.into()]);
+        let cmap = hebrew_cmap_missing_nun();
+        assert!(declared_unmapped_cids(&cmap, &font, &doc).is_empty());
+    }
+
+    #[test]
+    fn nothing_is_read_when_every_declared_cid_is_mapped() {
+        let (doc, font) = type0_font_with_w(vec![0xAB.into(), 0xAC.into(), 500.into()]);
+        let mut cmap = hebrew_cmap_missing_nun();
+        let mut asked = false;
+        recover_declared_unmapped_cids(
+            &mut cmap,
+            None,
+            || {
+                asked = true;
+                None
+            },
+            &font,
+            &doc,
+        );
+        assert!(
+            !asked,
+            "the program must not be read when nothing is missing"
+        );
+    }
 
     #[test]
     fn builtin_cmaps_are_embedded_in_the_binary() {
