@@ -708,7 +708,76 @@ fn stored_in_visual_order(
             leftward += 1;
         }
     }
-    leftward <= rightward
+    // A logical verdict is trusted only when the text it keeps is
+    // orthographically possible. Emission direction and intra-run character
+    // order are independent: a producer can walk runs right-to-left (leftward
+    // evidence) and still store each run's characters visually, and the
+    // forward-painted-run votes in `visual_ops` do not catch every such
+    // producer. Hebrew final forms make the mistake detectable with
+    // certainty, so they get the last word — in that direction only.
+    leftward <= rightward || stored_visually_by_orthography(items, candidates)
+}
+
+/// Hebrew letters that may appear only at the end of a word.
+fn is_hebrew_final_form(c: char) -> bool {
+    matches!(
+        c,
+        '\u{05DA}' | '\u{05DD}' | '\u{05DF}' | '\u{05E3}' | '\u{05E5}'
+    )
+}
+
+fn is_hebrew_letter(c: char) -> bool {
+    ('\u{05D0}'..='\u{05EA}').contains(&c)
+}
+
+/// Decide, from Hebrew orthography alone, that candidate runs hold visual-order
+/// text despite a leftward geometric verdict.
+///
+/// A word-initial final form (`ך ם ן ף ץ`) cannot occur in Hebrew, so it is
+/// proof of reversal rather than a heuristic preference — reversing a word that
+/// ends in one is exactly what puts it in front.
+///
+/// The test compares where the final forms sit rather than how many there are:
+/// correct Hebrew puts every one of them word-*terminally* and none
+/// word-initially, and reversal swaps the two counts. That makes the decision
+/// scale-free — no rate to tune, and no assumption about how often these
+/// letters occur in a given text — and it stays firmly one-sided: a correct
+/// logical-order producer (an OCR text layer, say) scores zero initial against
+/// a large terminal count and is never touched.
+fn stored_visually_by_orthography(items: &[TextItem], candidates: &[usize]) -> bool {
+    const MIN_WORDS: usize = 8;
+
+    let mut words = 0usize;
+    let mut initial = 0usize;
+    let mut terminal = 0usize;
+    for &idx in candidates {
+        let mut first = None;
+        let mut last = None;
+        let mut len = 0usize;
+        for c in items[idx].text.chars().chain(std::iter::once(' ')) {
+            if is_hebrew_letter(c) {
+                first = first.or(Some(c));
+                last = Some(c);
+                len += 1;
+                continue;
+            }
+            // Word boundary: score the run that just ended.
+            if len >= 2 {
+                words += 1;
+                if first.is_some_and(is_hebrew_final_form) {
+                    initial += 1;
+                }
+                if last.is_some_and(is_hebrew_final_form) {
+                    terminal += 1;
+                }
+            }
+            first = None;
+            last = None;
+            len = 0;
+        }
+    }
+
+    words >= MIN_WORDS && initial > terminal
 }
 
 /// Whether a page's right-to-left runs are stored in visual order (see
@@ -1738,6 +1807,68 @@ mod tests {
             mcid: None,
             baseline_shift: 0.0,
         }
+    }
+
+    /// Nine Hebrew words that all end in a final form (ך ם ן ף ץ) — enough to
+    /// clear the minimum sample, and the pattern reversal inverts.
+    const FINAL_FORM_WORDS: [&str; 9] = [
+        "\u{05E9}\u{05DC}\u{05D5}\u{05DD}",                 // שלום
+        "\u{05E1}\u{05E4}\u{05E8}\u{05D9}\u{05DD}",         // ספרים
+        "\u{05EA}\u{05DB}\u{05E0}\u{05D5}\u{05DF}",         // תכנון
+        "\u{05DE}\u{05D1}\u{05E0}\u{05D9}\u{05DD}",         // מבנים
+        "\u{05E7}\u{05D5}\u{05D1}\u{05E5}",                 // קובץ
+        "\u{05D3}\u{05D2}\u{05E9}\u{05D9}\u{05DD}",         // דגשים
+        "\u{05D0}\u{05DC}\u{05D5}\u{05E0}\u{05D9}\u{05DD}", // אלונים
+        "\u{05D6}\u{05DE}\u{05DF}",                         // זמן
+        "\u{05D7}\u{05DC}\u{05D5}\u{05DF}",                 // חלון
+    ];
+
+    /// Runs placed right-to-left along one baseline — each later run sits
+    /// further left — so the geometric vote reads leftward: the "logical
+    /// storage" verdict the orthography override has to second-guess.
+    fn leftward_emitted(texts: &[String]) -> (Vec<TextItem>, Vec<usize>) {
+        let items: Vec<TextItem> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, t)| make_rtl_item(t, 100.0 - i as f32 * 10.0, 700.0))
+            .collect();
+        let candidates = (0..items.len()).collect();
+        (items, candidates)
+    }
+
+    #[test]
+    fn orthography_overrides_a_wrong_leftward_verdict() {
+        // Runs emitted right-to-left but each stored in visual order. Every
+        // final form sits word-initially, which Hebrew forbids, so the page
+        // is visual storage whatever the walk says.
+        let visual: Vec<String> = FINAL_FORM_WORDS
+            .iter()
+            .map(|w| w.chars().rev().collect())
+            .collect();
+        let (items, candidates) = leftward_emitted(&visual);
+        assert!(stored_in_visual_order(&items, &candidates, 0, 0));
+    }
+
+    #[test]
+    fn orthography_leaves_a_correct_leftward_verdict_alone() {
+        // The same leftward geometry, but the text is already logical: final
+        // forms sit word-terminally, so the override must not fire. This is
+        // the OCR-text-layer case — reversing it would corrupt good output.
+        let logical: Vec<String> = FINAL_FORM_WORDS.iter().map(|w| w.to_string()).collect();
+        let (items, candidates) = leftward_emitted(&logical);
+        assert!(!stored_in_visual_order(&items, &candidates, 0, 0));
+    }
+
+    #[test]
+    fn orthography_needs_a_minimum_sample() {
+        // Below eight Hebrew words the evidence is too thin to overrule the
+        // geometry, even when every word looks reversed.
+        let visual: Vec<String> = FINAL_FORM_WORDS[..7]
+            .iter()
+            .map(|w| w.chars().rev().collect())
+            .collect();
+        let (items, candidates) = leftward_emitted(&visual);
+        assert!(!stored_in_visual_order(&items, &candidates, 0, 0));
     }
 
     #[test]
