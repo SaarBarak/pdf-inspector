@@ -1996,7 +1996,29 @@ fn inside_number(a: &str, b: &str) -> bool {
 /// holds together; gaps of one class that are wider than that could as
 /// well be the word gaps of one-letter words, and the fixed thresholds
 /// decide them: `None`.
+///
+/// Gaps of [`BREAK_GAP_EM`] or more — after a bullet, before a tab stop —
+/// are breaks whatever the line's letters do, and stay out of the split:
+/// a single one of them would otherwise make a class of its own against
+/// every letter *and* word gap, and the floor would land above the word
+/// gaps, gluing the line's words together. When any was left out, the
+/// floor is capped at that width, so they still separate.
 fn glyph_run_word_gap_floor(gaps: &[f32]) -> Option<f32> {
+    let sample: Vec<f32> = gaps.iter().copied().filter(|&g| g < BREAK_GAP_EM).collect();
+    let floor = glyph_run_word_gap_floor_of(&sample)?;
+    Some(if sample.len() < gaps.len() {
+        floor.min(BREAK_GAP_EM)
+    } else {
+        floor
+    })
+}
+
+/// A gap, in em, that is a break between words whatever the line's other
+/// gaps are (see [`glyph_run_word_gap_floor`]).
+const BREAK_GAP_EM: f32 = 1.0;
+
+/// [`glyph_run_word_gap_floor`] on a sample with the break gaps left out.
+fn glyph_run_word_gap_floor_of(gaps: &[f32]) -> Option<f32> {
     if gaps.len() < 3 {
         return None;
     }
@@ -2553,6 +2575,30 @@ mod tests {
         let gaps = [0.06, 0.08, 0.07, 0.34, 0.09, 0.06, 0.32, 0.08];
         let floor = glyph_run_word_gap_floor(&gaps).expect("two classes");
         assert!(floor > 0.09 && floor < 0.32, "{floor}");
+    }
+
+    #[test]
+    fn glyph_run_word_gap_floor_is_not_pulled_up_by_one_break_gap() {
+        // A bulleted Hebrew line (gaps measured on a real SOW): letters abut,
+        // word gaps are about a fifth of an em, and the bullet stands 1.24
+        // em from its text. The bullet gap must not become the only "word"
+        // class, or every word gap falls below the floor and the line is
+        // glued into one word.
+        let gaps = [
+            -0.01, -0.01, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.01, 0.01, 0.21, 0.22, 0.22,
+            0.23, 1.24,
+        ];
+        let floor = glyph_run_word_gap_floor(&gaps).expect("two classes");
+        assert!(floor > 0.01 && floor < 0.21, "{floor}");
+    }
+
+    #[test]
+    fn glyph_run_word_gap_floor_keeps_a_break_gap_in_a_one_word_line() {
+        // One word after a bullet: the letters hold together, the bullet
+        // gap still separates.
+        let gaps = [0.0, 0.01, 0.0, 0.0, 0.01, 1.24];
+        let floor = glyph_run_word_gap_floor(&gaps).expect("a floor");
+        assert!(floor > 0.01 && floor <= 1.24, "{floor}");
     }
 
     #[test]
