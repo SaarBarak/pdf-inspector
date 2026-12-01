@@ -148,6 +148,36 @@ re-applied (see SysAgentsHarness#604 for how the 1.27.1 move was checked).
    Existing `-rtl-fix.N` tags stay as they are — they are immutable history
    and the `anydoc` fork pins one of them. Only new tags use `-fork.N`.
 
+### Moving `develop` to the rebased line
+
+A rebase makes new commits, so the rebased branch is not "old `develop`
+plus more": it replaces `develop`. A merge would carry every patch twice
+(old copies and new ones) and bring back the conflicts the rebase already
+solved. This step is therefore the one allowed exception to "changes reach
+`develop` through a PR".
+
+1. **Old state:** check that the current `develop` tip already carries a
+   release tag (`git tag --points-at origin/develop`). If it does, the tag
+   is the backup. If it does not, tag it `archive/develop-<last tag>` first.
+2. **`upstream-base`:** move it to the new upstream commit
+   (`git tag -f -a upstream-base <commit>`, then
+   `git push -f origin refs/tags/upstream-base`). It marks which upstream
+   commit the patches sit on: `git log upstream-base..develop` lists exactly
+   this fork's patches. The next update starts from it.
+3. **`develop`:** force-push it to the rebased tip, with a lease on the old
+   tip so nothing pushed meanwhile is overwritten:
+   `git push --force-with-lease=develop:<old tip> origin <rebased tip>:refs/heads/develop`.
+4. **Other branches** cut from the old `develop` stay as they are, on the
+   old base. Whoever picks one up rebases it onto the new `develop` first.
+5. **Anyone with a local `develop`:** `git fetch && git reset --hard origin/develop`.
+
+Who is not affected: every consumer pins a tag (SysAgentsHarness, the anydoc
+fork, released lines), and no release tag moves.
+
+Done for the 1.27.1 move on 2026-12-01: `develop` moved from `cfc8679`
+(still tag `v1.17.0-fork.1`) to the rebased line; `upstream-base` moved
+from `65b7fa1` to `6723b39`.
+
 ## Adding a new patch
 
 Branch off `develop`, do the work, merge back in, re-tag. Same process as
